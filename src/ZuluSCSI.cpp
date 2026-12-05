@@ -119,11 +119,23 @@ void save_logfile(bool always = false)
     // When debug is on, save after every SCSI command.
     if (always || g_log_debug || (LOG_SAVE_INTERVAL_MS > 0 && (uint32_t)(millis() - prev_log_save) > LOG_SAVE_INTERVAL_MS))
     {
-      g_logfile.write(log_get_buffer(&prev_log_pos));
-      g_logfile.flush();
+      uint32_t available = 0;
+      const char *text = log_get_buffer(&prev_log_pos, &available);
+      bool ok = g_logfile.write(text, available) == available && g_logfile.sync();
 
       prev_log_len = loglen;
       prev_log_save = millis();
+
+      if (!ok && g_logfile.isOpen())
+      {
+        // After a failed write the card's state is uncertain, and every
+        // further log write also updates the directory and allocation data.
+        // Stop writing to the card; keep the log in RAM and on the console.
+        // Reinserting the card, or a restart, resumes logging.
+        g_log_to_sd = false;
+        logmsg("WARNING: writing ", LOGFILE, " failed (SD error ", (int)SD.sdErrorCode(),
+               "), no further log messages will be written to the SD card. Check or replace the card.");
+      }
     }
   }
 }
