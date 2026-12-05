@@ -42,6 +42,7 @@
 #include "ZuluSCSI_partition_table.h"
 #include "ImageBackingStore.h"
 #include "ROMDrive.h"
+#include "Toolbox.h"
 #include <new> // For placement new
 #include "QuirksCheck.h"
 #include <minIni.h>
@@ -1851,7 +1852,16 @@ void scsiDiskLoadConfig(int target_idx)
     image_config_t &img = g_DiskImages[target_idx];
     img.image_index = IMAGE_INDEX_MAX;
     int blocksize = 0;
-    if (scsiDiskGetNextImageName(img, filename, sizeof(filename)))
+    // A boot image chosen by the host with the Toolbox takes precedence
+    // over IMG0, the image directory and the root folder scan.
+    bool bootOverride = toolboxBootImageOverride(target_idx, filename, sizeof(filename));
+    if (bootOverride && !img.has_image_directory)
+    {
+        // Same as an IMG0 entry. With an image directory, keep the type
+        // scsiDiskSetConfig() derived from it (e.g. CD3/ = CD-ROM).
+        img.deviceType = g_scsi_settings.getDevice(target_idx)->deviceType;
+    }
+    if (bootOverride || scsiDiskGetNextImageName(img, filename, sizeof(filename)))
     {
         // Record that a real image was configured for this ID -- before
         // the open attempt below, which may fail -- so a failure here

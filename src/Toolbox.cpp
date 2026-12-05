@@ -325,6 +325,8 @@ static void onGetCapabilities()
         scsiDev.data[1] |= TOOLBOX_CAP_SET_WORKING_DIR;
     if (toolboxOption("EnableToolboxReboot"))
         scsiDev.data[1] |= TOOLBOX_CAP_REBOOT;
+    if (toolboxOption("EnableToolboxBootImage"))
+        scsiDev.data[1] |= TOOLBOX_CAP_BOOT_IMAGE;
     // bytes 2-7 reserved
     scsiDev.dataLen = 8;
     scsiDev.phase = DATA_IN;
@@ -584,6 +586,185 @@ static void onSetImage(int target)
     }
 }
 
+// ---- Boot image selection (METADATA 0x11 / 0x12, EnableToolboxBootImage) ----
+//
+// The choice is kept in TOOLBOX_BOOT_FILE on the SD card, one "ID=path"
+// line per target, and applied by scsiDiskLoadConfig() at the next start.
+// minIni is built read-only and zuluscsi.ini belongs to the user, so the
+// firmware keeps its own small file instead of editing the config.
+
+static bool toolboxBootImageEnabled()
+{
+    return scsiToolboxEnabled() && toolboxOption("EnableToolboxBootImage");
+}
+
+// Reads the zuluboot.txt entry for target into buf. False if there is none.
+static bool toolboxReadBootEntry(int target, char *buf, size_t buflen)
+{
+    char line[MAX_FILE_PATH + 8];
+    bool found = false;
+    buf[0] = '\0';
+    FsFile f = SD.open("/" TOOLBOX_BOOT_FILE, O_RDONLY);
+    if (!f.isOpen())
+        return false;
+    while (!found && f.fgets(line, sizeof(line)) > 0)
+    {
+        char *eq = strchr(line, '=');
+        if (eq != line + 1 || scsiParseId(line[0]) != target)
+            continue;
+        char *value = eq + 1;
+        size_t len = strlen(value);
+        while (len > 0 && (value[len - 1] == '\n' || value[len - 1] == '\r' || value[len - 1] == ' '))
+            value[--len] = '\0';
+        if (len == 0 || len >= buflen)
+            continue;
+        strcpy(buf, value);
+        found = true;
+    }
+    f.close();
+    return found;
+}
+
+// Replaces (or with an empty path removes) the entry for target.
+static bool toolboxWriteBootEntry(int target, const char *path)
+{
+    static char entries[S2S_MAX_TARGETS][MAX_FILE_PATH + 1];
+    bool any = false;
+    for (int i = 0; i < S2S_MAX_TARGETS; i++)
+    {
+        if (i == target)
+            strcpy(entries[i], path);
+        else
+            toolboxReadBootEntry(i, entries[i], sizeof(entries[i]));
+        if (entries[i][0])
+            any = true;
+    }
+
+    if (!any)
+    {
+        SD.remove("/" TOOLBOX_BOOT_FILE);
+        return true;
+    }
+
+    FsFile f = SD.open("/" TOOLBOX_BOOT_FILE, O_WRONLY | O_CREAT | O_TRUNC);
+    if (!f.isOpen())
+        return false;
+    const char header[] = "# Boot image per SCSI ID, written by the Toolbox (EnableToolboxBootImage)\n";
+    f.write(header, sizeof(header) - 1);
+    for (int i = 0; i < S2S_MAX_TARGETS; i++)
+    {
+        if (!entries[i][0])
+            continue;
+        char line[MAX_FILE_PATH + 8];
+        int len = snprintf(line, sizeof(line), "%c=%s\n", scsiEncodeID(i), entries[i]);
+        f.write(line, len);
+    }
+    bool ok = !f.getWriteError();
+    f.sync();
+    f.close();
+    return ok;
+}
+
+bool toolboxBootImageOverride(int target_idx, char *buf, size_t buflen)
+{
+    if (!toolboxBootImageEnabled())
+        return false;
+    if (!toolboxReadBootEntry(target_idx, buf, buflen))
+        return false;
+
+    FsFile f = SD.open(buf, O_RDONLY);
+    bool exists = f.isOpen();
+    f.close();
+    if (!exists)
+    {
+        logmsg(TOOLBOX_BOOT_FILE ": image ", buf, " for ID ", target_idx, " not found, using the normal configuration");
+        buf[0] = '\0';
+        return false;
+    }
+    logmsg(TOOLBOX_BOOT_FILE ": ID ", target_idx, " starts with ", buf);
+    return true;
+}
+
+// Like toolboxTargetFromCdb(), but the target need not have an image yet.
+static int toolboxAnyTargetFromCdb()
+{
+    int target = scsiDev.cdb[2];
+    if (target == 0xFF)
+    {
+        image_config_t &img = *(image_config_t*)scsiDev.target->cfg;
+        target = img.scsiId & S2S_CFG_TARGET_ID_BITS;
+    }
+    if (target >= S2S_MAX_TARGETS)
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+        return -1;
+    }
+    return target;
+}
+
+// METADATA 0x11: CDB[2] = target.
+// CDB[3] bit 0 = 0: path follows as DATA OUT, CDB[8] = its length; an empty
+//                   path clears the choice.
+// CDB[3] bit 0 = 1: use image CDB[4] from LIST_IMAGES, no data.
+static void onSetBootImage()
+{
+    int target = toolboxAnyTargetFromCdb();
+    if (target < 0)
+        return;
+
+    static char path[MAX_FILE_PATH * 2 + 2];
+    if (scsiDev.cdb[3] & 0x01)
+    {
+        if (!toolboxImagePath(target, scsiDev.cdb[4], path, sizeof(path)))
+        {
+            toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+            return;
+        }
+    }
+    else if (!toolboxReadParam(path, MAX_FILE_PATH, scsiDev.cdb[8]))
+    {
+        return;
+    }
+
+    if (toolboxWriteBlocked(NULL))
+        return;
+
+    if (path[0])
+    {
+        FsFile f = SD.open(path, O_RDONLY);
+        bool exists = f.isOpen();
+        f.close();
+        if (!exists || strlen(path) >= MAX_FILE_PATH || strstr(path, "..") || strchr(path, '\n'))
+        {
+            logmsg("Toolbox: boot image '", path, "' not usable");
+            toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+            return;
+        }
+    }
+
+    if (!toolboxWriteBootEntry(target, path))
+    {
+        toolboxCheckCondition(MEDIUM_ERROR, WRITE_ERROR_AUTO_REALLOCATION_FAILED);
+        return;
+    }
+    if (path[0])
+        logmsg("Toolbox: ID ", target, " will start with ", path, " after the next reboot");
+    else
+        logmsg("Toolbox: boot image for ID ", target, " cleared");
+}
+
+// METADATA 0x12: CDB[2] = target, CDB[8] = allocation length.
+// Returns the path, empty if no boot image is set.
+static void onGetBootImage()
+{
+    int target = toolboxAnyTargetFromCdb();
+    if (target < 0)
+        return;
+    char path[MAX_FILE_PATH + 1];
+    toolboxReadBootEntry(target, path, sizeof(path));
+    toolboxReturnString(path, scsiDev.cdb[8]);
+}
+
 // METADATA 0x10: reboot after this command completes. The main loop sees
 // g_rebooting, waits for transfers to finish, closes the images, saves the
 // log, syncs the card and resets the MCU (see spin_for_reboot()).
@@ -659,6 +840,20 @@ static void onMetadataCommand()
                 return;
             }
             onReboot();
+            break;
+
+        case TOOLBOX_SUBCMD_SET_BOOT_IMAGE:
+        case TOOLBOX_SUBCMD_GET_BOOT_IMAGE:
+            if (!toolboxBootImageEnabled())
+            {
+                dbgmsg("TOOLBOX_METADATA: boot image disabled, set EnableToolboxBootImage = 1");
+                toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+                return;
+            }
+            if (subcommand == TOOLBOX_SUBCMD_SET_BOOT_IMAGE)
+                onSetBootImage();
+            else
+                onGetBootImage();
             break;
 
         case TOOLBOX_SUBCMD_COUNT_IMAGES:
