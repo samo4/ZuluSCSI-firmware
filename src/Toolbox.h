@@ -25,6 +25,14 @@
 
 #define CD_IMG_DIR "CD%c"
 
+// Wire-format notes for client writers (these differ from, or are missing
+// in, the BlueSCSI wiki and are kept as they are for compatibility):
+// - LIST_FILES / LIST_CDS entry byte 1 is 0x00 for a directory and 0x01 for
+//   a regular file.
+// - SEND_FILE_10 CDB[3-5] is applied with seekCur(), i.e. relative to the
+//   current write position. Clients writing sequentially must send 0.
+// - GET_FILE CDB[2-5] counts 4 KiB blocks; files over 4 GiB are supported.
+
 #define TOOLBOX_LIST_FILES     0xD0
 #define TOOLBOX_GET_FILE       0xD1
 #define TOOLBOX_COUNT_FILES    0xD2

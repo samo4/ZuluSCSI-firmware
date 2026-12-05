@@ -385,23 +385,29 @@ void onGetFile10(char * dir_name) {
             gFile.close();
         }
         gFile = get_file_from_index(index, dir_name);
-        if(!gFile.isDirectory() && !gFile.isReadable())
+        if (!gFile.isOpen() || gFile.isDirectory() || !gFile.isReadable())
         {
-            scsiDev.status = CHECK_CONDITION;
-            scsiDev.target->sense.code = ILLEGAL_REQUEST;
-            //SCSI_ASC_INVALID_FIELD_IN_CDB
-            scsiDev.phase = STATUS;
+            gFile.close();
+            toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
             return;
         }
     }
+    else if (!gFile.isOpen() || gFile.isWritable())
+    {
+        // No download in progress: the host must start at offset 0
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+        return;
+    }
 
-    uint32_t file_total = gFile.size();
-        uint32_t byte_offset = offset * 4096;
+    // 64-bit arithmetic: the offset is in 4 KiB units, so files over 4 GiB
+    // are reachable without changing the command format.
+    uint64_t file_total = gFile.size();
+    uint64_t byte_offset = (uint64_t)offset * 4096;
     uint32_t bytes_requested = (uint32_t)block_count * 4096;
 
     // Cap to remaining file size
     if (byte_offset + bytes_requested > file_total) {
-        bytes_requested = (byte_offset < file_total) ? (file_total - byte_offset) : 0;
+        bytes_requested = (byte_offset < file_total) ? (uint32_t)(file_total - byte_offset) : 0;
     }
 
     // Cap to buffer size
@@ -412,6 +418,12 @@ void onGetFile10(char * dir_name) {
     memset(scsiDev.data, 0, bytes_requested);
     gFile.seekSet(byte_offset);
     int bytes_read = gFile.read(scsiDev.data, bytes_requested);
+    if (bytes_read < 0)
+    {
+        gFile.close();
+        toolboxCheckCondition(MEDIUM_ERROR, UNRECOVERED_READ_ERROR);
+        return;
+    }
     if(byte_offset + bytes_read >= file_total) // transfer done, close.
     {
         gFile.close();
