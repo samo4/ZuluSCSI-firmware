@@ -31,6 +31,8 @@ extern "C" {
 #include <mode.h>
 }
 
+extern bool g_rebooting;
+
 extern "C" int8_t scsiToolboxEnabled()
 {
     static int8_t enabled = -1;
@@ -61,6 +63,8 @@ static int getToolBoxSharedDir(char * dir_name)
   }
   return ini_gets("SCSI", "ToolBoxSharedDir", "/shared", dir_name, MAX_FILE_PATH, CONFIGFILE);
 }
+
+FsFile gFile; // global so we can keep it open while transferring.
 
 static void toolboxCheckCondition(uint8_t sense_key, uint16_t asc)
 {
@@ -319,6 +323,8 @@ static void onGetCapabilities()
     scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND;
     if (toolboxOption("EnableToolboxWorkingDir"))
         scsiDev.data[1] |= TOOLBOX_CAP_SET_WORKING_DIR;
+    if (toolboxOption("EnableToolboxReboot"))
+        scsiDev.data[1] |= TOOLBOX_CAP_REBOOT;
     // bytes 2-7 reserved
     scsiDev.dataLen = 8;
     scsiDev.phase = DATA_IN;
@@ -401,6 +407,20 @@ static void onGetWorkingDir()
     toolboxReturnString(path, scsiDev.cdb[8]);
 }
 
+// METADATA 0x10: reboot after this command completes. The main loop sees
+// g_rebooting, waits for transfers to finish, closes the images, saves the
+// log, syncs the card and resets the MCU (see spin_for_reboot()).
+static void onReboot()
+{
+    if (gFile.isOpen())
+    {
+        gFile.sync();
+        gFile.close();
+    }
+    logmsg("Toolbox: reboot requested by the host");
+    g_rebooting = true;
+}
+
 // Handle 0xD9 metadata command with subcommands
 // CDB[1] = subcommand
 // CDB[8] = allocation or parameter list length, meaning depends on subcommand
@@ -454,6 +474,16 @@ static void onMetadataCommand()
                 onGetWorkingDir();
             break;
 
+        case TOOLBOX_SUBCMD_REBOOT:
+            if (!toolboxOption("EnableToolboxReboot"))
+            {
+                dbgmsg("TOOLBOX_METADATA: reboot disabled, set EnableToolboxReboot = 1");
+                toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+                return;
+            }
+            onReboot();
+            break;
+
         default:
             dbgmsg("TOOLBOX_METADATA: Unknown subcommand ", subcommand);
             toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
@@ -474,7 +504,6 @@ static void onSetNextCD(const char * img_dir)
     switchNextImage(img, full_path);
 }
 
-FsFile gFile; // global so we can keep it open while transferring.
 void onGetFile10(char * dir_name) {
     uint8_t index = scsiDev.cdb[1];
 

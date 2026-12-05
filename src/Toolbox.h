@@ -52,11 +52,13 @@
 #define TOOLBOX_SUBCMD_GET_CAPABILITIES 0x01
 #define TOOLBOX_SUBCMD_SET_WORKING_DIR  0x02  // BlueSCSI compatible, needs EnableToolboxWorkingDir
 #define TOOLBOX_SUBCMD_GET_WORKING_DIR  0x03  // BlueSCSI compatible, needs EnableToolboxWorkingDir
+#define TOOLBOX_SUBCMD_REBOOT           0x10  // needs EnableToolboxReboot
 
 // Capability flags for TOOLBOX_SUBCMD_GET_CAPABILITIES
 #define TOOLBOX_CAP_LARGE_TRANSFERS     0x01  // Supports transfers larger than 512 bytes
 #define TOOLBOX_CAP_LARGE_SEND       0x02  // Supports 32KB send file chunks
 #define TOOLBOX_CAP_SET_WORKING_DIR     0x04  // METADATA 0x02 / 0x03
+#define TOOLBOX_CAP_REBOOT              0x08  // METADATA 0x10
 
 // Current Toolbox API version
 #define TOOLBOX_API_VERSION             0
