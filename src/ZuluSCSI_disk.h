@@ -234,6 +234,10 @@ int findNextImageAfter(image_config_t &img, const char* dirname, const char* fil
 // configured for multiple images.
 int scsiDiskGetNextImageName(image_config_t &img, char *buf, size_t buflen);
 
+// Gets the name of the image directory of a target (ImgDir, or a default
+// per-ID folder such as CD3). Returns its length, 0 if the target has none.
+int scsiDiskGetImageDirName(int target_idx, char *buf, size_t buflen);
+
 // Get pointer to extended image configuration based on target idx
 image_config_t &scsiDiskGetImageConfig(int target_idx);
 

@@ -53,12 +53,16 @@
 #define TOOLBOX_SUBCMD_SET_WORKING_DIR  0x02  // BlueSCSI compatible, needs EnableToolboxWorkingDir
 #define TOOLBOX_SUBCMD_GET_WORKING_DIR  0x03  // BlueSCSI compatible, needs EnableToolboxWorkingDir
 #define TOOLBOX_SUBCMD_REBOOT           0x10  // needs EnableToolboxReboot
+#define TOOLBOX_SUBCMD_COUNT_IMAGES     0x13  // CDB[2] = ID (0xFF = this target)
+#define TOOLBOX_SUBCMD_LIST_IMAGES      0x14  // CDB[2] = ID, CDB[7-8] = allocation length
+#define TOOLBOX_SUBCMD_SET_IMAGE        0x15  // CDB[2] = ID, CDB[3] = index; removable media only
 
 // Capability flags for TOOLBOX_SUBCMD_GET_CAPABILITIES
 #define TOOLBOX_CAP_LARGE_TRANSFERS     0x01  // Supports transfers larger than 512 bytes
 #define TOOLBOX_CAP_LARGE_SEND       0x02  // Supports 32KB send file chunks
 #define TOOLBOX_CAP_SET_WORKING_DIR     0x04  // METADATA 0x02 / 0x03
 #define TOOLBOX_CAP_REBOOT              0x08  // METADATA 0x10
+#define TOOLBOX_CAP_IMAGES              0x20  // METADATA 0x13 - 0x15
 
 // Current Toolbox API version
 #define TOOLBOX_API_VERSION             0

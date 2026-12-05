@@ -320,7 +320,7 @@ static void onGetCapabilities()
 {
     memset(scsiDev.data, 0, 8);
     scsiDev.data[0] = TOOLBOX_API_VERSION;
-    scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND;
+    scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND | TOOLBOX_CAP_IMAGES;
     if (toolboxOption("EnableToolboxWorkingDir"))
         scsiDev.data[1] |= TOOLBOX_CAP_SET_WORKING_DIR;
     if (toolboxOption("EnableToolboxReboot"))
@@ -407,6 +407,183 @@ static void onGetWorkingDir()
     toolboxReturnString(path, scsiDev.cdb[8]);
 }
 
+// ---- Image lists for any target (METADATA 0x13 - 0x15) ----
+
+// Called for each selectable image of a target, in listing order.
+typedef void (*toolbox_image_cb)(int index, const char *path, bool isDir, uint64_t size, void *ctx);
+
+// Enumerates the images a target can switch between: the files in its image
+// directory (ImgDir or a default per-ID folder such as CD3), otherwise its
+// IMG0..IMG99 list. Returns the number of images.
+static int toolboxEnumImages(int target, toolbox_image_cb cb, void *ctx)
+{
+    static char dirname[MAX_FILE_PATH + 1];
+    static char name[MAX_FILE_PATH + 1];
+    static char path[MAX_FILE_PATH * 2 + 2];
+    int count = 0;
+
+    if (scsiDiskGetImageDirName(target, dirname, sizeof(dirname)) > 0)
+    {
+        FsFile dir, file;
+        if (!dir.open(dirname))
+            return 0;
+        while (count < MAX_FILE_LISTING_FILES && file.openNext(&dir, O_RDONLY))
+        {
+            bool isDir = file.isDir();
+            file.getName(name, sizeof(name));
+            bool valid = name[0] != '.' &&
+                (isDir ? (scsiDiskFolderContainsCueSheet(&file) || scsiDiskFolderIsTapeFolder(&file))
+                       : scsiDiskFilenameValid(name, true));
+            uint64_t size = isDir ? 0 : file.fileSize();
+            file.close();
+            if (!valid)
+                continue;
+            snprintf(path, sizeof(path), "%s/%s", strcmp(dirname, "/") == 0 ? "" : dirname, name);
+            if (cb)
+                cb(count, path, isDir, size, ctx);
+            count++;
+        }
+        dir.close();
+    }
+    else
+    {
+        char section[SCSI_INI_SECTION_SIZE];
+        scsiGetIniSection(target, section, sizeof(section));
+        for (int i = 0; i <= IMAGE_INDEX_MAX && count < MAX_FILE_LISTING_FILES; i++)
+        {
+            if (scsiDiskReadImgX(section, i, path, sizeof(path)) <= 0 || path[0] == '\0')
+                continue;
+            FsFile f = SD.open(path, O_RDONLY);
+            bool isDir = f.isOpen() && f.isDir();
+            uint64_t size = (f.isOpen() && !isDir) ? f.fileSize() : 0;
+            f.close();
+            if (cb)
+                cb(count, path, isDir, size, ctx);
+            count++;
+        }
+    }
+    return count;
+}
+
+static void toolboxImageListCb(int index, const char *path, bool isDir, uint64_t size, void *ctx)
+{
+    (void)ctx;
+    uint8_t *entry = &scsiDev.data[ENTRY_SIZE * index];
+    const char *name = toolboxBaseName(path);
+    memset(entry, 0, ENTRY_SIZE);
+    entry[0] = index;
+    entry[1] = isDir ? 0x00 : 0x01;  // same convention as LIST_FILES
+    strncpy((char*)&entry[2], name, MAX_MAC_PATH);
+    entry[35] = (size >> 32) & 0xff;
+    entry[36] = (size >> 24) & 0xff;
+    entry[37] = (size >> 16) & 0xff;
+    entry[38] = (size >> 8) & 0xff;
+    entry[39] = size & 0xff;
+}
+
+struct ToolboxImageFind
+{
+    int want;
+    char *path;
+    size_t pathlen;
+};
+
+static void toolboxImageFindCb(int index, const char *path, bool isDir, uint64_t size, void *ctx)
+{
+    (void)isDir;
+    (void)size;
+    ToolboxImageFind *find = (ToolboxImageFind*)ctx;
+    if (index == find->want)
+    {
+        strncpy(find->path, path, find->pathlen - 1);
+        find->path[find->pathlen - 1] = '\0';
+    }
+}
+
+// Path of image number `index` of a target, false if there is none.
+static bool toolboxImagePath(int target, int index, char *path, size_t pathlen)
+{
+    ToolboxImageFind find = {index, path, pathlen};
+    path[0] = '\0';
+    toolboxEnumImages(target, toolboxImageFindCb, &find);
+    return path[0] != '\0';
+}
+
+// CDB[2] selects the target: a SCSI ID, or 0xFF for the addressed target.
+// Returns -1 (with CHECK CONDITION set) if it is not a configured target.
+static int toolboxTargetFromCdb()
+{
+    int target = scsiDev.cdb[2];
+    if (target == 0xFF)
+    {
+        image_config_t &img = *(image_config_t*)scsiDev.target->cfg;
+        target = img.scsiId & S2S_CFG_TARGET_ID_BITS;
+    }
+    if (target >= S2S_MAX_TARGETS ||
+        !(scsiDiskGetImageConfig(target).scsiId & S2S_CFG_TARGET_ENABLED))
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+        return -1;
+    }
+    return target;
+}
+
+// METADATA 0x13: CDB[2] = target, returns 1 byte image count
+static void onCountImages(int target)
+{
+    scsiDev.data[0] = (uint8_t)toolboxEnumImages(target, NULL, NULL);
+    scsiDev.dataLen = 1;
+    scsiDev.phase = DATA_IN;
+}
+
+// METADATA 0x14: CDB[2] = target, CDB[7-8] = allocation length.
+// Returns 40 byte entries in the LIST_FILES format.
+static void onListImages(int target)
+{
+    uint32_t alloc_len = ((uint32_t)scsiDev.cdb[7] << 8) | scsiDev.cdb[8];
+    memset(scsiDev.data, 0, ENTRY_SIZE * MAX_FILE_LISTING_FILES);
+    int count = toolboxEnumImages(target, toolboxImageListCb, NULL);
+    scsiDev.dataLen = ENTRY_SIZE * count;
+    if (scsiDev.dataLen > alloc_len)
+        scsiDev.dataLen = alloc_len;
+    scsiDev.phase = DATA_IN;
+}
+
+// METADATA 0x15: CDB[2] = target, CDB[3] = image index from LIST_IMAGES.
+// Inserts that image now. Only removable media: swapping the disk under a
+// running OS corrupts it, use SET_BOOT_IMAGE and REBOOT for fixed disks.
+static void onSetImage(int target)
+{
+    image_config_t &img = scsiDiskGetImageConfig(target);
+    switch (img.deviceType)
+    {
+        case S2S_CFG_REMOVABLE:
+        case S2S_CFG_OPTICAL:
+        case S2S_CFG_FLOPPY_14MB:
+        case S2S_CFG_MO:
+        case S2S_CFG_SEQUENTIAL:
+        case S2S_CFG_ZIP100:
+            break;
+        default:
+            logmsg("Toolbox: ID ", target, " has no removable media, image not switched");
+            toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+            return;
+    }
+
+    static char path[MAX_FILE_PATH * 2 + 2];
+    if (!toolboxImagePath(target, scsiDev.cdb[3], path, sizeof(path)))
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+        return;
+    }
+    if (strlen(path) >= MAX_FILE_PATH || !switchNextImage(img, path))
+    {
+        logmsg("Toolbox: switching ID ", target, " to ", path, " failed");
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+}
+
 // METADATA 0x10: reboot after this command completes. The main loop sees
 // g_rebooting, waits for transfers to finish, closes the images, saves the
 // log, syncs the card and resets the MCU (see spin_for_reboot()).
@@ -483,6 +660,22 @@ static void onMetadataCommand()
             }
             onReboot();
             break;
+
+        case TOOLBOX_SUBCMD_COUNT_IMAGES:
+        case TOOLBOX_SUBCMD_LIST_IMAGES:
+        case TOOLBOX_SUBCMD_SET_IMAGE:
+        {
+            int target = toolboxTargetFromCdb();
+            if (target < 0)
+                return;
+            if (subcommand == TOOLBOX_SUBCMD_COUNT_IMAGES)
+                onCountImages(target);
+            else if (subcommand == TOOLBOX_SUBCMD_LIST_IMAGES)
+                onListImages(target);
+            else
+                onSetImage(target);
+            break;
+        }
 
         default:
             dbgmsg("TOOLBOX_METADATA: Unknown subcommand ", subcommand);

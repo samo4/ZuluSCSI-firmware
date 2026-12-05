@@ -1633,6 +1633,27 @@ int scsiDiskReadImgX(const char *section, int index, char *buf, size_t buflen)
     return ret;
 }
 
+int scsiDiskGetImageDirName(int target_idx, char *buf, size_t buflen)
+{
+    image_config_t &img = g_DiskImages[target_idx];
+    buf[0] = '\0';
+    if (!img.has_image_directory)
+        return 0;
+
+    char section[SCSI_INI_SECTION_SIZE];
+    scsiGetIniSection(target_idx, section, sizeof(section));
+    int dirlen = 0;
+#ifdef DYNAMIC_SCSI_ID
+    if (g_dynamic_scsi_id >= 0 && target_idx == (int)g_dynamic_scsi_id)
+        dirlen = ini_gets(DYNAMIC_SCSI_INI_SECTION, "ImgDir", "", buf, buflen, CONFIGFILE);
+#endif
+    if (!dirlen)
+        dirlen = ini_gets(section, "ImgDir", "", buf, buflen, CONFIGFILE);
+    if (!dirlen && img.image_directory.isOpen())
+        dirlen = img.image_directory.getName(buf, buflen);
+    return dirlen;
+}
+
 int scsiDiskGetNextImageName(image_config_t &img, char *buf, size_t buflen)
 {
     int target_idx = img.scsiId & S2S_CFG_TARGET_ID_BITS;
