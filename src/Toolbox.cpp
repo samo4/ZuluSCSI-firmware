@@ -43,6 +43,25 @@ extern "C" int8_t scsiToolboxEnabled()
 }
 
 
+static bool toolboxOption(const char *key)
+{
+    return ini_getbool("SCSI", key, 0, CONFIGFILE);
+}
+
+// Working directory set by the host with METADATA SET_WORKING_DIR.
+// Empty: use ToolBoxSharedDir from the config file. Kept until reboot.
+static char g_toolboxDir[MAX_FILE_PATH + 1] = "";
+
+static int getToolBoxSharedDir(char * dir_name)
+{
+  if (g_toolboxDir[0] != '\0')
+  {
+    strcpy(dir_name, g_toolboxDir);
+    return strlen(dir_name);
+  }
+  return ini_gets("SCSI", "ToolBoxSharedDir", "/shared", dir_name, MAX_FILE_PATH, CONFIGFILE);
+}
+
 static void toolboxCheckCondition(uint8_t sense_key, uint16_t asc)
 {
     scsiDev.status = CHECK_CONDITION;
@@ -298,56 +317,146 @@ static void onGetCapabilities()
     memset(scsiDev.data, 0, 8);
     scsiDev.data[0] = TOOLBOX_API_VERSION;
     scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND;
+    if (toolboxOption("EnableToolboxWorkingDir"))
+        scsiDev.data[1] |= TOOLBOX_CAP_SET_WORKING_DIR;
     // bytes 2-7 reserved
     scsiDev.dataLen = 8;
     scsiDev.phase = DATA_IN;
 }
 
+// Receive a parameter list of len bytes from the host and NUL-terminate it.
+static bool toolboxReadParam(char *buf, size_t bufsize, uint8_t len)
+{
+    if (len >= bufsize)
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+        return false;
+    }
+    if (len > 0)
+    {
+        scsiEnterPhase(DATA_OUT);
+        scsiRead((uint8_t*)buf, len, NULL);
+    }
+    buf[len] = '\0';
+    return true;
+}
+
+// Return a NUL-terminated string, zero padded to the allocation length.
+static void toolboxReturnString(const char *str, uint8_t alloc_len)
+{
+    if (alloc_len == 0)
+        return;
+    size_t len = strlen(str) + 1;
+    if (len > alloc_len)
+        len = alloc_len;
+    memset(scsiDev.data, 0, alloc_len);
+    memcpy(scsiDev.data, str, len);
+    scsiDev.dataLen = alloc_len;
+    scsiDev.phase = DATA_IN;
+}
+
+// Absolute path, no parent references
+static bool toolboxPathValid(const char *path)
+{
+    return path[0] == '/' && strstr(path, "/..") == NULL;
+}
+
+// METADATA 0x02: CDB[8] = length of the NUL-terminated path that follows
+// (DATA OUT). A zero length or empty path returns to ToolBoxSharedDir.
+static void onSetWorkingDir()
+{
+    char path[MAX_FILE_PATH + 1];
+    if (!toolboxReadParam(path, sizeof(path), scsiDev.cdb[8]))
+        return;
+
+    if (path[0] == '\0')
+    {
+        g_toolboxDir[0] = '\0';
+        logmsg("Toolbox: working directory reset to ToolBoxSharedDir");
+        return;
+    }
+
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        path[--len] = '\0';
+
+    FsFile dir;
+    if (!toolboxPathValid(path) || !dir.open(path) || !dir.isDir())
+    {
+        dir.close();
+        logmsg("Toolbox: invalid working directory '", path, "'");
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+    dir.close();
+    strcpy(g_toolboxDir, path);
+    logmsg("Toolbox: working directory set to ", g_toolboxDir);
+}
+
+// METADATA 0x03: CDB[8] = allocation length
+static void onGetWorkingDir()
+{
+    char path[MAX_FILE_PATH + 1];
+    getToolBoxSharedDir(path);
+    toolboxReturnString(path, scsiDev.cdb[8]);
+}
+
 // Handle 0xD9 metadata command with subcommands
 // CDB[1] = subcommand
-// CDB[8] = allocation length (0 = 8 for backward compatibility)
+// CDB[8] = allocation or parameter list length, meaning depends on subcommand
 static void onMetadataCommand()
 {
     uint8_t subcommand = scsiDev.cdb[1];
     uint8_t alloc_len = scsiDev.cdb[8];
 
-    // Treat 0 as 8 for backward compatibility with older clients
-    if (alloc_len == 0)
-    {
-        alloc_len = 8;
-    }
-
-    // Currently max response is 8 bytes
-    if (alloc_len > 8)
-    {
-        dbgmsg("TOOLBOX_METADATA: allocation length ", alloc_len, " exceeds maximum 8");
-        scsiDev.status = CHECK_CONDITION;
-        scsiDev.target->sense.code = ILLEGAL_REQUEST;
-        scsiDev.phase = STATUS;
-        return;
-    }
-
     switch (subcommand)
     {
         case TOOLBOX_SUBCMD_LIST_DEVICES:
-            dbgmsg("TOOLBOX_METADATA: LIST_DEVICES");
-            onListDevices();
-            // Truncate to requested allocation length
-            if (scsiDev.dataLen > alloc_len)
-                scsiDev.dataLen = alloc_len;
-            break;
         case TOOLBOX_SUBCMD_GET_CAPABILITIES:
-            dbgmsg("TOOLBOX_METADATA: GET_CAPABILITIES");
-            onGetCapabilities();
+            // Treat 0 as 8 for backward compatibility with older clients
+            if (alloc_len == 0)
+            {
+                alloc_len = 8;
+            }
+            // Max response is 8 bytes
+            if (alloc_len > 8)
+            {
+                dbgmsg("TOOLBOX_METADATA: allocation length ", alloc_len, " exceeds maximum 8");
+                toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+                return;
+            }
+            if (subcommand == TOOLBOX_SUBCMD_LIST_DEVICES)
+            {
+                dbgmsg("TOOLBOX_METADATA: LIST_DEVICES");
+                onListDevices();
+            }
+            else
+            {
+                dbgmsg("TOOLBOX_METADATA: GET_CAPABILITIES");
+                onGetCapabilities();
+            }
             // Truncate to requested allocation length
             if (scsiDev.dataLen > alloc_len)
                 scsiDev.dataLen = alloc_len;
             break;
+
+        case TOOLBOX_SUBCMD_SET_WORKING_DIR:
+        case TOOLBOX_SUBCMD_GET_WORKING_DIR:
+            if (!toolboxOption("EnableToolboxWorkingDir"))
+            {
+                dbgmsg("TOOLBOX_METADATA: working directory disabled, set EnableToolboxWorkingDir = 1");
+                toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+                return;
+            }
+            if (subcommand == TOOLBOX_SUBCMD_SET_WORKING_DIR)
+                onSetWorkingDir();
+            else
+                onGetWorkingDir();
+            break;
+
         default:
             dbgmsg("TOOLBOX_METADATA: Unknown subcommand ", subcommand);
-            scsiDev.status = CHECK_CONDITION;
-            scsiDev.target->sense.code = ILLEGAL_REQUEST;
-            scsiDev.phase = STATUS;
+            toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
             break;
     }
 }
@@ -544,11 +653,6 @@ static void onToggleDebug()
         scsiDev.dataLen = 1;
         scsiDev.phase = DATA_IN;
     }
-}
-
-static int getToolBoxSharedDir(char * dir_name)
-{
-  return ini_gets("SCSI", "ToolBoxSharedDir", "/shared", dir_name, MAX_FILE_PATH, CONFIGFILE);
 }
 
 extern "C" int scsiToolboxCommand()
