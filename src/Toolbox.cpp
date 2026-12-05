@@ -327,6 +327,8 @@ static void onGetCapabilities()
         scsiDev.data[1] |= TOOLBOX_CAP_REBOOT;
     if (toolboxOption("EnableToolboxBootImage"))
         scsiDev.data[1] |= TOOLBOX_CAP_BOOT_IMAGE;
+    if (toolboxOption("EnableToolboxFileOps"))
+        scsiDev.data[1] |= TOOLBOX_CAP_FILE_OPS;
     // bytes 2-7 reserved
     scsiDev.dataLen = 8;
     scsiDev.phase = DATA_IN;
@@ -765,6 +767,83 @@ static void onGetBootImage()
     toolboxReturnString(path, scsiDev.cdb[8]);
 }
 
+// ---- Delete / rename in the working directory (METADATA 0x16 / 0x17) ----
+
+// A plain file name: no folders, no hidden files
+static bool toolboxPlainName(const char *name)
+{
+    return name[0] != '\0' && name[0] != '.' && !strchr(name, '/') && !strchr(name, '\\');
+}
+
+static void toolboxPathInWorkingDir(const char *name, char *path, size_t pathlen)
+{
+    char dir[MAX_FILE_PATH + 1];
+    getToolBoxSharedDir(dir);
+    size_t dirlen = strlen(dir);
+    bool slash = dirlen > 0 && dir[dirlen - 1] == '/';
+    snprintf(path, pathlen, "%s%s%s", dir, slash ? "" : "/", name);
+}
+
+// METADATA 0x16: DATA OUT = file name, CDB[8] = its length
+static void onDeleteFile()
+{
+    char name[MAX_FILE_PATH + 1];
+    static char path[MAX_FILE_PATH * 2 + 2];
+    if (!toolboxReadParam(name, sizeof(name), scsiDev.cdb[8]))
+        return;
+    if (!toolboxPlainName(name))
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+    if (toolboxWriteBlocked(name))
+        return;
+
+    toolboxPathInWorkingDir(name, path, sizeof(path));
+    FsFile f = SD.open(path, O_RDONLY);
+    bool isFile = f.isOpen() && !f.isDir();
+    f.close();
+    if (!isFile || !SD.remove(path))
+    {
+        logmsg("Toolbox: could not delete ", path);
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+    logmsg("Toolbox: deleted ", path);
+}
+
+// METADATA 0x17: DATA OUT = "old\0new\0", CDB[8] = total length
+static void onRenameFile()
+{
+    char names[MAX_FILE_PATH * 2 + 2];
+    static char oldpath[MAX_FILE_PATH * 2 + 2];
+    static char newpath[MAX_FILE_PATH * 2 + 2];
+    uint8_t len = scsiDev.cdb[8];
+    if (!toolboxReadParam(names, sizeof(names), len))
+        return;
+
+    const char *oldname = names;
+    size_t oldlen = strlen(oldname);
+    const char *newname = (oldlen + 1 < len) ? names + oldlen + 1 : "";
+    if (!toolboxPlainName(oldname) || !toolboxPlainName(newname))
+    {
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+    if (toolboxWriteBlocked(oldname) || toolboxWriteBlocked(newname))
+        return;
+
+    toolboxPathInWorkingDir(oldname, oldpath, sizeof(oldpath));
+    toolboxPathInWorkingDir(newname, newpath, sizeof(newpath));
+    if (!SD.exists(oldpath) || SD.exists(newpath) || !SD.rename(oldpath, newpath))
+    {
+        logmsg("Toolbox: could not rename ", oldpath, " to ", newpath);
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
+    logmsg("Toolbox: renamed ", oldpath, " to ", newpath);
+}
+
 // METADATA 0x10: reboot after this command completes. The main loop sees
 // g_rebooting, waits for transfers to finish, closes the images, saves the
 // log, syncs the card and resets the MCU (see spin_for_reboot()).
@@ -854,6 +933,20 @@ static void onMetadataCommand()
                 onSetBootImage();
             else
                 onGetBootImage();
+            break;
+
+        case TOOLBOX_SUBCMD_DELETE_FILE:
+        case TOOLBOX_SUBCMD_RENAME_FILE:
+            if (!toolboxOption("EnableToolboxFileOps"))
+            {
+                dbgmsg("TOOLBOX_METADATA: file operations disabled, set EnableToolboxFileOps = 1");
+                toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+                return;
+            }
+            if (subcommand == TOOLBOX_SUBCMD_DELETE_FILE)
+                onDeleteFile();
+            else
+                onRenameFile();
             break;
 
         case TOOLBOX_SUBCMD_COUNT_IMAGES:
