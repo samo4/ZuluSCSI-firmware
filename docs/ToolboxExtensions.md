@@ -1,268 +1,152 @@
-# Toolbox extensions: proposal
+# Toolbox extensions
 
-The Toolbox already lets a host on the SCSI bus list, download and upload files
-on the SD card and switch CD images. This proposal adds a few small firmware
-pieces, about 300 lines in total, so that the host can also:
+These extensions add to the Toolbox vendor commands (see
+[src/Toolbox.cpp](../src/Toolbox.cpp)). A host on the SCSI bus can then:
 
-- put files anywhere on the card, including disk images and firmware updates
-- choose which disk image a target boots from, then reboot
-- switch images on any removable target, not only CD-ROMs
+- put files anywhere on the SD card, including disk images and firmware updates
+- choose which image each SCSI ID starts with, then restart the ZuluSCSI
+  (an "OS switcher" for machines with several bootable disks)
+- list and switch the images of any target, not only CD-ROMs
 - delete and rename files
-- do all of this without risking the image a running OS is using
+- do all of this without overwriting a file that is in use
 
-A portable host client that already speaks the current protocol (Linux, Solaris,
-SunOS 4, with a simulator) is at
-[samo4/zulutoolbox](https://github.com/samo4/zulutoolbox). Each feature below
-lists the client work it needs.
+All new functions are **METADATA (`0xD9`) subcommands**. Opcodes `D0`-`DA`
+already override Apple CD audio and Plextor commands when the Toolbox is
+enabled, so the extensions take no more of the vendor range. Each one is
+advertised by a capability bit, and the ones that change the card or the
+device's state are off unless enabled in `zuluscsi.ini`.
 
-## What exists today
+A portable host client (Linux, Solaris/illumos, SunOS 4, with a simulator for
+testing) is at [samo4/zulutoolbox](https://github.com/samo4/zulutoolbox).
 
-| Opcode | Command | Notes |
+## Settings
+
+All are in `[SCSI]` and need `EnableToolbox = 1`.
+
+| Setting | Default | Enables |
 |---|---|---|
-| `D0` / `D2` | LIST / COUNT_FILES | shared dir only, max 100 entries, names cut to 32 chars |
-| `D1` | GET_FILE | 4 KiB blocks, up to 16 per command |
-| `D3` `D4` `D5` | SEND_FILE PREP / 10 / END | shared dir only |
-| `D6` | TOGGLE_DEBUG | |
-| `D7` / `DA` / `D8` | LIST / COUNT / SET_NEXT_CD | only the `CD<ID>` folder, only CD-ROM semantics |
-| `D9` | METADATA | `00` list devices, `01` capabilities (reports `0x03`) |
+| `EnableToolboxWorkingDir` | 0 | SET/GET_WORKING_DIR: the file commands may use any folder on the card |
+| `EnableToolboxReboot` | 0 | REBOOT |
+| `EnableToolboxBootImage` | 0 | SET/GET_BOOT_IMAGE, and applying `zuluboot.txt` at start |
+| `EnableToolboxFileOps` | 0 | DELETE_FILE, RENAME_FILE |
 
-Code: [src/Toolbox.cpp](../src/Toolbox.cpp), dispatch from
-[lib/SCSI2SD/src/firmware/scsi.c](../lib/SCSI2SD/src/firmware/scsi.c) and
-[vendor.c](../lib/SCSI2SD/src/firmware/vendor.c).
+Listing and switching images (0x13-0x15) need no setting. They do no more
+than the existing `SET_NEXT_CD`.
 
-## Design rule: no new opcodes
+## Capability bits (METADATA 0x01, byte 1)
 
-Opcodes `D0`-`DA` already override Apple CD audio and Plextor extensions when
-the Toolbox is on. To avoid taking more of the vendor range, all new functions
-are **METADATA (`D9`) subcommands**, numbered from `0x10` so they don't collide
-with BlueSCSI's own `0x02`/`0x03`. Each one is advertised by a capability bit,
-so old clients and old firmware keep working. The numbers should be agreed with
-BlueSCSI before merging.
+| Bit | Name | Set when |
+|---|---|---|
+| `0x01` | LARGE_TRANSFERS | always |
+| `0x02` | LARGE_SEND | always |
+| `0x04` | SET_WORKING_DIR | `EnableToolboxWorkingDir = 1` (same bit as BlueSCSI) |
+| `0x08` | REBOOT | `EnableToolboxReboot = 1` |
+| `0x10` | BOOT_IMAGE | `EnableToolboxBootImage = 1` |
+| `0x20` | IMAGES | always |
+| `0x40` | FILE_OPS | `EnableToolboxFileOps = 1` |
 
-`onMetadataCommand()` currently rejects any allocation length above 8 for every
-subcommand. The first step is to move that check into the subcommands that need
-it.
+A disabled or unknown subcommand returns CHECK CONDITION, ILLEGAL REQUEST,
+INVALID FIELD IN CDB.
 
----
+## Subcommands
 
-## 1. Set / get working directory (BlueSCSI compatible)
+`CDB[0] = 0xD9`, `CDB[1]` = subcommand. "Target" is `CDB[2]`: a SCSI ID, or
+`0xFF` for the target the command was sent to. Strings are NUL-terminated.
 
-**Why:** this is the key that opens everything else. Uploads can go straight
-into an image folder (`HD3/`, `CD4/`) or into `/` for a firmware update.
-BlueSCSI already defines it, so its clients work unchanged.
+| Sub | Name | CDB | Data |
+|---|---|---|---|
+| `0x02` | SET_WORKING_DIR | `[8]` = length | OUT: absolute path; empty = back to `ToolBoxSharedDir` |
+| `0x03` | GET_WORKING_DIR | `[8]` = allocation length | IN: path, zero padded |
+| `0x10` | REBOOT | - | none |
+| `0x11` | SET_BOOT_IMAGE | `[2]` target; `[3]` bit 0 = by index; `[4]` = index; `[8]` = length | OUT: path from the card root (when not by index); empty = clear |
+| `0x12` | GET_BOOT_IMAGE | `[2]` target; `[8]` = allocation length | IN: path, empty if none |
+| `0x13` | COUNT_IMAGES | `[2]` target | IN: 1 byte |
+| `0x14` | LIST_IMAGES | `[2]` target; `[7-8]` = allocation length | IN: 40-byte entries, LIST_FILES format |
+| `0x15` | SET_IMAGE | `[2]` target; `[3]` = index | none |
+| `0x16` | DELETE_FILE | `[8]` = length | OUT: file name in the working directory |
+| `0x17` | RENAME_FILE | `[8]` = total length | OUT: `old\0new\0` in the working directory |
 
-| | |
-|---|---|
-| Subcommands | `0x02` SET_WORKING_DIR (DATA OUT, CDB[8] = length ≤ 64, NUL-terminated; empty = back to `ToolBoxSharedDir`), `0x03` GET_WORKING_DIR (DATA IN, CDB[8] = alloc ≤ 256) |
-| Capability | `0x04` CAP_SET_WORKING_DIR (already defined by BlueSCSI) |
-| Firmware | ~50 lines |
-| Client | ~30 lines: `zulutoolbox cd-dir PATH`, `pwd` |
+### Working directory (0x02 / 0x03)
 
-```cpp
-static char g_toolboxDir[MAX_FILE_PATH] = "";   // "" = use ToolBoxSharedDir
+This matches BlueSCSI's subcommands of the same numbers. LIST_FILES,
+COUNT_FILES, GET_FILE, SEND_FILE_PREP, DELETE_FILE and RENAME_FILE use this
+folder instead of `ToolBoxSharedDir` until it is reset or the device restarts.
+The path must start with `/`, must not contain `/..` and must be an existing
+folder.
 
-static int getToolBoxSharedDir(char *dir_name)
-{
-    if (g_toolboxDir[0]) { strcpy(dir_name, g_toolboxDir); return strlen(dir_name); }
-    return ini_gets("SCSI", "ToolBoxSharedDir", "/shared", dir_name, MAX_FILE_PATH, CONFIGFILE);
-}
+### Reboot (0x10)
 
-static void onSetWorkingDir()
-{
-    uint8_t len = scsiDev.cdb[8];
-    char path[65] = {0};
-    if (len > 64) { illegalRequest(); return; }
-    scsiEnterPhase(DATA_OUT);
-    scsiRead((uint8_t*)path, len, NULL);
-    if (path[0] && (!SD.exists(path) || strstr(path, ".."))) { illegalRequest(); return; }
-    strcpy(g_toolboxDir, path);
-    scsiDev.phase = STATUS;
-}
-```
+Sets the flag the main loop already uses for a safe restart. The command
+completes with GOOD status first. The main loop then waits for transfers,
+closes the images, saves the log, syncs the card and resets the MCU.
 
-## 2. Reboot
+### Boot image (0x11 / 0x12)
 
-**Why:** a new firmware file or a new boot-image choice only takes effect at
-boot. Today someone has to power-cycle the box.
+The choice is stored in `zuluboot.txt` in the card root, one `ID=path` line
+per target, e.g. `3=HD/macos9.hda`. At start, `scsiDiskLoadConfig()` uses that
+image for the ID ahead of `IMG0`, `ImgDir` and the root folder scan. If the
+file no longer exists, it logs this and falls back to the normal
+configuration. minIni is built read-only and `zuluscsi.ini` belongs to the
+user, so the firmware keeps its own file instead of editing the config.
+Deleting `zuluboot.txt`, or setting `EnableToolboxBootImage = 0`, restores
+the normal behaviour.
 
-| | |
-|---|---|
-| Subcommand | `0x10` REBOOT (no data) |
-| Capability | `0x08` CAP_REBOOT |
-| Firmware | ~15 lines |
-| Client | ~10 lines: `zulutoolbox reboot` |
+Swapping a disk under a running OS corrupts it, so the choice only takes
+effect at the next start. Use REBOOT, or power cycle.
 
-The main loop already has a safe reboot path. `g_rebooting` makes
-`spin_for_reboot()` wait for transfers to finish, close the images, save the
-log, sync the card and reset the MCU
-([src/ZuluSCSI.cpp](../src/ZuluSCSI.cpp), `spin_for_reboot`). The command only
-needs to set the flag after the status phase, so the host still gets GOOD:
+### Images of any target (0x13 - 0x15)
 
-```cpp
-extern bool g_rebooting;
-case TOOLBOX_SUBCMD_REBOOT:
-    logmsg("Toolbox: reboot requested by host");
-    g_rebooting = true;          // acted on by the main loop after STATUS
-    scsiDev.phase = STATUS;
-    break;
-```
+The list is the target's image directory (`ImgDir`, or a default per-ID folder
+such as `CD3/`), or else its `IMG0`..`IMG99` list. SET_IMAGE inserts the image
+now through `switchNextImage()`, including media-change reporting. It only
+accepts removable media (removable disk, CD-ROM, floppy, MO, tape, Zip); for
+fixed disks, use SET_BOOT_IMAGE.
 
-## 3. Firmware update from the host
+### Delete / rename (0x16 / 0x17)
 
-**Why:** you can update a ZuluSCSI that's built into a machine without opening
-the case or pulling the SD card.
+Only plain file names in the working directory: no `/`, no hidden files, no
+folders.
 
-| | |
-|---|---|
-| Firmware | **none** beyond features 1 and 2 |
-| Client | ~40 lines: `zulutoolbox update ZuluSCSI_*.zip` |
+## Write safety (all file-changing commands)
 
-The client does SET_WORKING_DIR `/`, then `put` under a name of 32 characters
-or less that keeps the `ZuluSCSI` prefix and the `.zip` extension, then
-SET_WORKING_DIR back, then REBOOT. The existing boot-time `firmware_update()`
-checks the CRC, unpacks and flashes the bundle; a rejected `.bin` is renamed to
-`.bad` by the bootloader. Nothing new has to be trusted.
+SEND_FILE_PREP, DELETE_FILE, RENAME_FILE and SET_BOOT_IMAGE are refused with
+DATA PROTECT / WRITE PROTECTED when:
 
-**Workaround today:** setting `ToolBoxSharedDir = /` in the INI lets the
-current firmware accept the upload. Only the reboot is missing.
+- a target gives the host raw access to the card's own file system
+  (`scsiDiskExposesCardFileSystem()`), or
+- the file name matches an open image, cue sheet or multi-bin folder of any
+  target, the log file or `zuluscsi.ini`. Only base names are compared, so the
+  check errs on the side of refusing.
 
-## 4. Boot-image selection ("OS switcher")
+## Other fixes
 
-**Why:** this is the headline feature. Keep several bootable disks for a
-machine on one card, pick one from the running OS, reboot into it. Swapping the
-disk under a running OS is not safe, so the choice takes effect at the next
-power-up or reboot.
+- GET_FILE uses 64-bit offsets, so files over 4 GiB can be downloaded (the CDB
+  already counts 4 KiB blocks).
+- GET_FILE rejects folders, unknown indexes and a non-zero offset without a
+  download in progress, and reports read errors.
+- These existing wire-format details are now documented in
+  [src/Toolbox.h](../src/Toolbox.h):
+  - LIST_FILES marks a directory with `0x00` and a file with `0x01`.
+  - The SEND_FILE_10 offset is relative to the current write position.
 
-| | |
-|---|---|
-| Subcommands | `0x11` SET_BOOT_IMAGE (CDB[2] = SCSI ID, DATA OUT = path relative to the card root, CDB[8] = length; empty = clear), `0x12` GET_BOOT_IMAGE (CDB[2] = ID, DATA IN path) |
-| Capability | `0x10` CAP_BOOT_IMAGE |
-| Firmware | ~80 lines |
-| Client | ~50 lines: `zulutoolbox boot [ID] [IMAGE\|--clear]` |
+## Using it from a host
 
-**Storage.** minIni is built read-only (`INI_READONLY` in
-[lib/minIni/minGlue.h](../lib/minIni/minGlue.h)), and `zuluscsi.ini` is the
-user's file, so the firmware shouldn't rewrite it. Instead it keeps a separate
-small file, `/zuluboot.txt`, with one line per target:
+With [zulutoolbox](https://github.com/samo4/zulutoolbox):
 
-```
-3=HD/macos9.hda
-5=CD5/install.iso
-```
-
-**Applying it.** In `scsiDiskReadImgX()`
-([src/ZuluSCSI_disk.cpp](../src/ZuluSCSI_disk.cpp)), for `index == 0`, check
-`zuluboot.txt` first. If there is an entry for this target and the file exists,
-return it in place of `IMG0`. Everything downstream (block size from the file
-name, type detection, `IMGn` cycling) keeps working, because the override looks
-exactly like an `IMG0 =` line. If the file is missing, log it and fall back, so
-a bad choice can't leave the target without a disk.
-
-```cpp
-static bool bootOverride(int target, char *buf, size_t buflen)
-{
-    FsFile f = SD.open("/zuluboot.txt", O_RDONLY);
-    char line[MAX_FILE_PATH + 4];
-    while (f.isOpen() && f.fgets(line, sizeof(line)) > 0) {
-        char *eq = strchr(line, '=');
-        if (!eq || scsiParseId(line[0]) != target) continue;
-        strtok(eq + 1, "\r\n");
-        if (SD.exists(eq + 1)) { strlcpy(buf, eq + 1, buflen); f.close(); return true; }
-        logmsg("zuluboot.txt: ", eq + 1, " not found, using normal config");
-    }
-    f.close();
-    return false;
-}
-```
-
-The writer rewrites the file with the line for that target replaced (at most 16
-short lines) and refuses while `scsiDiskExposesCardFileSystem()` is true.
-
-**Usage:**
 ```sh
-zulutoolbox /dev/sg3 images            # list candidate images (feature 5)
-zulutoolbox /dev/sg3 boot 3 HD/netbsd.hda
-zulutoolbox /dev/sg3 reboot             # or just shut down the host
+zulutoolbox /dev/sg3 info                  # shows the enabled extensions
+zulutoolbox /dev/sg3 wd /HD3               # upload straight into an image folder
+zulutoolbox /dev/sg3 put netbsd.hda
+zulutoolbox -i 3 /dev/sg3 images           # images of ID 3
+zulutoolbox -i 3 /dev/sg3 boot netbsd.hda  # start ID 3 with it next time
+zulutoolbox /dev/sg3 reboot
+zulutoolbox -i 4 /dev/sr0 insert debian.iso  # change a CD now
+zulutoolbox /dev/sg3 update ZuluSCSI_RP2MCU_2026-12-05.zip  # firmware update + restart
 ```
 
-## 5. List and switch images for any target
+## Open points before proposing upstream
 
-**Why:** `LIST_CDS` and `SET_NEXT_CD` only look in `CD<ID>`. They should cover
-whatever the target is actually set up with: `ImgDir`, the `IMG0`..`IMG99`
-list, or the `CD<ID>`/`HD<ID>` default folders. They should also work for
-removable disks, MO, Zip and tape, not just CD-ROM.
-
-| | |
-|---|---|
-| Subcommands | `0x13` LIST_IMAGES (CDB[2] = ID, 40-byte entries as in LIST_FILES, with the full path in a longer entry variant if CDB[3] = 1), `0x14` SET_NEXT_IMAGE (CDB[2] = ID, CDB[3] = index) |
-| Capability | `0x20` CAP_IMAGES |
-| Firmware | ~60 lines, mostly calling existing functions |
-| Client | ~40 lines: `images [ID]`, `insert [ID] NAME` |
-
-`switchNextImage()` already does the work, including the eject/re-insert and
-CD media-change events. For removable media it can be applied at once. For
-fixed disks the firmware should refuse with ILLEGAL REQUEST, because swapping a
-mounted disk corrupts it. The client then suggests `boot` + `reboot`.
-`ManualMediaLoad` targets already accept "Toolbox image selection" (see
-[ManualMediaLoad.md](ManualMediaLoad.md)), so this fits the current model.
-
-## 6. Delete and rename
-
-**Why:** keeps the card manageable from the host: remove old images, rename an
-upload into a default name like `HD30_512.hda`.
-
-| | |
-|---|---|
-| Subcommands | `0x15` DELETE (DATA OUT name), `0x16` RENAME (DATA OUT `old\0new\0`) in the working dir |
-| Capability | `0x40` CAP_FILE_OPS |
-| Firmware | ~40 lines |
-| Client | ~30 lines: `rm NAME`, `mv OLD NEW` |
-
-## 7. Write safety
-
-**Why:** the Toolbox currently lets a host overwrite or truncate the very image
-it's running from, or write the FAT while the host has raw access to the card.
-
-| | |
-|---|---|
-| Firmware | ~25 lines; no protocol change |
-| Client | none (the client reports the CHECK CONDITION) |
-
-- In SEND_FILE_PREP, DELETE and RENAME: refuse when the target path is the open
-  file of any `g_DiskImages[i]`.
-- Refuse all file-modifying commands while `scsiDiskExposesCardFileSystem()` is
-  true (same reason the firmware already avoids writing its log there).
-- Use ASC `0x27` (WRITE PROTECTED) so clients can show a useful message.
-
-## 8. Small protocol fixes
-
-| Fix | Lines | Notes |
-|---|---|---|
-| GET_FILE above 4 GiB | ~3 | Do `byte_offset` and `file_total` in `uint64_t`. The CDB offset is already in 4 KiB units, so the wire format doesn't change. |
-| Document the directory flag | 0 | The firmware sends `0x00` for a directory and `0x01` for a file, the opposite of the BlueSCSI wiki. Fix the docs, not the firmware, because existing clients depend on it. |
-| Document the relative SEND offset | 0 | `onSendFile10()` uses `seekCur()`, so CDB[3-5] is relative. Clients must send 0 for sequential writes. |
-| More than 100 files | ~15 | Optional: CDB[2] = start index for LIST_FILES, so clients can page. |
-
----
-
-## Summary
-
-| # | Feature | Firmware | Client | Depends on |
-|---|---|---|---|---|
-| 1 | Working directory (BlueSCSI compatible) | ~50 | ~30 | |
-| 2 | Reboot | ~15 | ~10 | |
-| 3 | Firmware update from host | 0 | ~40 | 1, 2 |
-| 4 | Boot-image selection | ~80 | ~50 | (5 for listing) |
-| 5 | List and switch images, any target | ~60 | ~40 | |
-| 6 | Delete / rename | ~40 | ~30 | 1 |
-| 7 | Write safety | ~25 | 0 | |
-| 8 | Protocol fixes | ~20 | 0 | |
-| | **Total** | **~290** | **~200** | |
-
-Suggested order:
-1. Features 7 and 2: tiny, and they make everything after them safe and usable.
-2. Feature 1, which brings feature 3 for free.
-3. Features 5 and 4: the OS switcher.
-4. Features 6 and 8.
-
-Each step can be its own pull request.
+- Agree subcommand and capability numbers `0x10`-`0x17` / `0x08`-`0x40` with
+  BlueSCSI, so clients work with both.
+- The hardware (RP2040, RP2350) has not been tested yet. CI only checks that it
+  builds.
