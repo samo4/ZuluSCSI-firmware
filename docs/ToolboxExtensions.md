@@ -141,7 +141,7 @@ zulutoolbox -i 3 /dev/sg3 images           # images of ID 3
 zulutoolbox -i 3 /dev/sg3 boot netbsd.hda  # start ID 3 with it next time
 zulutoolbox /dev/sg3 reboot
 zulutoolbox -i 4 /dev/sr0 insert debian.iso  # change a CD now
-zulutoolbox /dev/sg3 update ZuluSCSI_RP2MCU_2026-12-05.zip  # firmware update + restart
+zulutoolbox /dev/sg3 update ZuluSCSI-FW_2026-12-05_389f37b.zip  # firmware update + restart
 ```
 
 ## Open points before proposing upstream
