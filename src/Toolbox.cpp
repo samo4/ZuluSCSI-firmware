@@ -43,6 +43,69 @@ extern "C" int8_t scsiToolboxEnabled()
 }
 
 
+static void toolboxCheckCondition(uint8_t sense_key, uint16_t asc)
+{
+    scsiDev.status = CHECK_CONDITION;
+    scsiDev.target->sense.code = sense_key;
+    scsiDev.target->sense.asc = asc;
+    scsiDev.phase = STATUS;
+}
+
+static const char *toolboxBaseName(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// True if a file with this name is in use by the firmware: an open disk
+// image, cue sheet or multi-bin folder of any target, or the log file.
+// Compares base names only, so it errs on the side of refusing.
+static bool toolboxFileInUse(const char *path)
+{
+    const char *name = toolboxBaseName(path);
+    char buf[MAX_FILE_PATH + 1];
+
+    if (strcasecmp(name, LOGFILE) == 0 || strcasecmp(name, LOGFILEPREV) == 0 ||
+        strcasecmp(name, CONFIGFILE) == 0)
+        return true;
+
+    for (int i = 0; i < S2S_MAX_TARGETS; i++)
+    {
+        image_config_t &img = scsiDiskGetImageConfig(i);
+        if (img.file.isOpen() && img.file.getFilename(buf, sizeof(buf)) > 0 &&
+            strcasecmp(buf, name) == 0)
+            return true;
+        if (img.cuesheetfile.isOpen() && img.cuesheetfile.getName(buf, sizeof(buf)) > 0 &&
+            strcasecmp(buf, name) == 0)
+            return true;
+        if (img.bin_container.isOpen() && img.bin_container.getName(buf, sizeof(buf)) > 0 &&
+            strcasecmp(buf, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+// Refuses (with CHECK CONDITION, DATA PROTECT / WRITE PROTECTED) a Toolbox
+// operation that would modify the SD card file system when that is unsafe:
+// the host has raw access to the card's own file system, or the named file
+// is in use. Returns true if the operation must not go ahead.
+static bool toolboxWriteBlocked(const char *path)
+{
+    if (scsiDiskExposesCardFileSystem())
+    {
+        logmsg("Toolbox: refusing to modify the SD card while a target exposes its file system raw");
+        toolboxCheckCondition(DATA_PROTECT, WRITE_PROTECTED);
+        return true;
+    }
+    if (path && toolboxFileInUse(path))
+    {
+        logmsg("Toolbox: refusing to modify '", path, "', the file is in use");
+        toolboxCheckCondition(DATA_PROTECT, WRITE_PROTECTED);
+        return true;
+    }
+    return false;
+}
+
 static bool toolboxFilenameValid(const char* name, const bool isCD = false)
 {
     if(strlen(name) == 0)
@@ -369,6 +432,14 @@ static void onSendFilePrep(char * dir_name)
     file_name[32] = '\0';
 
     dbgmsg("TOOLBOX OPEN FILE FOR WRITE: '", file_name, "'");
+    if (gFile.isOpen())
+    {
+        gFile.close();
+    }
+    if (toolboxWriteBlocked(file_name))
+    {
+        return;
+    }
     SD.chdir(dir_name);
     gFile.open(file_name, O_WRONLY | O_CREAT | O_TRUNC);
     SD.chdir("/");
