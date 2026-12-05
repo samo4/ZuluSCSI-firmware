@@ -54,6 +54,19 @@ static bool toolboxOption(const char *key)
 // Empty: use ToolBoxSharedDir from the config file. Kept until reboot.
 static char g_toolboxDir[MAX_FILE_PATH + 1] = "";
 
+// Scratch space for path names in the upper part of the SCSI data buffer,
+// which Toolbox responses (at most 4 KiB) never reach. Boards with long
+// path names (MAX_FILE_PATH 260) have no RAM to spare for static buffers,
+// and large stack buffers have caused overflows before.
+#define TOOLBOX_SCRATCH_SLOT   1024
+#define TOOLBOX_SCRATCH_BASE   16384
+#define TOOLBOX_SCRATCH(n)     ((char*)&scsiDev.data[TOOLBOX_SCRATCH_BASE + (n) * TOOLBOX_SCRATCH_SLOT])
+#define TOOLBOX_BOOT_ENTRIES   32768
+static_assert(MAX_FILE_PATH * 2 + 2 <= TOOLBOX_SCRATCH_SLOT, "Toolbox scratch slot too small");
+static_assert(TOOLBOX_BOOT_ENTRIES + S2S_MAX_TARGETS * (MAX_FILE_PATH + 1) <= sizeof(scsiDev.data),
+              "SCSI data buffer too small for Toolbox scratch space");
+// Slots: 0-2 image enumeration, 3 path argument, 4 second path, 5 names, 6 in-use check
+
 static int getToolBoxSharedDir(char * dir_name)
 {
   if (g_toolboxDir[0] != '\0')
@@ -86,7 +99,8 @@ static const char *toolboxBaseName(const char *path)
 static bool toolboxFileInUse(const char *path)
 {
     const char *name = toolboxBaseName(path);
-    char buf[MAX_FILE_PATH + 1];
+    char *buf = TOOLBOX_SCRATCH(6);
+    const size_t bufsize = MAX_FILE_PATH + 1;
 
     if (strcasecmp(name, LOGFILE) == 0 || strcasecmp(name, LOGFILEPREV) == 0 ||
         strcasecmp(name, CONFIGFILE) == 0)
@@ -95,13 +109,13 @@ static bool toolboxFileInUse(const char *path)
     for (int i = 0; i < S2S_MAX_TARGETS; i++)
     {
         image_config_t &img = scsiDiskGetImageConfig(i);
-        if (img.file.isOpen() && img.file.getFilename(buf, sizeof(buf)) > 0 &&
+        if (img.file.isOpen() && img.file.getFilename(buf, bufsize) > 0 &&
             strcasecmp(buf, name) == 0)
             return true;
-        if (img.cuesheetfile.isOpen() && img.cuesheetfile.getName(buf, sizeof(buf)) > 0 &&
+        if (img.cuesheetfile.isOpen() && img.cuesheetfile.getName(buf, bufsize) > 0 &&
             strcasecmp(buf, name) == 0)
             return true;
-        if (img.bin_container.isOpen() && img.bin_container.getName(buf, sizeof(buf)) > 0 &&
+        if (img.bin_container.isOpen() && img.bin_container.getName(buf, bufsize) > 0 &&
             strcasecmp(buf, name) == 0)
             return true;
     }
@@ -375,8 +389,8 @@ static bool toolboxPathValid(const char *path)
 // (DATA OUT). A zero length or empty path returns to ToolBoxSharedDir.
 static void onSetWorkingDir()
 {
-    char path[MAX_FILE_PATH + 1];
-    if (!toolboxReadParam(path, sizeof(path), scsiDev.cdb[8]))
+    char *path = TOOLBOX_SCRATCH(3);
+    if (!toolboxReadParam(path, MAX_FILE_PATH + 1, scsiDev.cdb[8]))
         return;
 
     if (path[0] == '\0')
@@ -406,7 +420,7 @@ static void onSetWorkingDir()
 // METADATA 0x03: CDB[8] = allocation length
 static void onGetWorkingDir()
 {
-    char path[MAX_FILE_PATH + 1];
+    char *path = TOOLBOX_SCRATCH(3);
     getToolBoxSharedDir(path);
     toolboxReturnString(path, scsiDev.cdb[8]);
 }
@@ -421,12 +435,14 @@ typedef void (*toolbox_image_cb)(int index, const char *path, bool isDir, uint64
 // IMG0..IMG99 list. Returns the number of images.
 static int toolboxEnumImages(int target, toolbox_image_cb cb, void *ctx)
 {
-    static char dirname[MAX_FILE_PATH + 1];
-    static char name[MAX_FILE_PATH + 1];
-    static char path[MAX_FILE_PATH * 2 + 2];
+    char *dirname = TOOLBOX_SCRATCH(0);
+    char *name = TOOLBOX_SCRATCH(1);
+    char *path = TOOLBOX_SCRATCH(2);
+    const size_t namesize = MAX_FILE_PATH + 1;
+    const size_t pathsize = MAX_FILE_PATH * 2 + 2;
     int count = 0;
 
-    if (scsiDiskGetImageDirName(target, dirname, sizeof(dirname)) > 0)
+    if (scsiDiskGetImageDirName(target, dirname, namesize) > 0)
     {
         FsFile dir, file;
         if (!dir.open(dirname))
@@ -434,15 +450,19 @@ static int toolboxEnumImages(int target, toolbox_image_cb cb, void *ctx)
         while (count < MAX_FILE_LISTING_FILES && file.openNext(&dir, O_RDONLY))
         {
             bool isDir = file.isDir();
-            file.getName(name, sizeof(name));
+            file.getName(name, namesize);
             bool valid = name[0] != '.' &&
                 (isDir ? (scsiDiskFolderContainsCueSheet(&file) || scsiDiskFolderIsTapeFolder(&file))
                        : scsiDiskFilenameValid(name, true));
             uint64_t size = isDir ? 0 : file.fileSize();
             file.close();
-            if (!valid)
+            size_t dirlen = strcmp(dirname, "/") == 0 ? 0 : strlen(dirname);
+            size_t namelen = strlen(name);
+            if (!valid || dirlen + namelen + 2 > pathsize)
                 continue;
-            snprintf(path, sizeof(path), "%s/%s", strcmp(dirname, "/") == 0 ? "" : dirname, name);
+            memcpy(path, dirname, dirlen);
+            path[dirlen] = '/';
+            memcpy(path + dirlen + 1, name, namelen + 1);
             if (cb)
                 cb(count, path, isDir, size, ctx);
             count++;
@@ -455,7 +475,7 @@ static int toolboxEnumImages(int target, toolbox_image_cb cb, void *ctx)
         scsiGetIniSection(target, section, sizeof(section));
         for (int i = 0; i <= IMAGE_INDEX_MAX && count < MAX_FILE_LISTING_FILES; i++)
         {
-            if (scsiDiskReadImgX(section, i, path, sizeof(path)) <= 0 || path[0] == '\0')
+            if (scsiDiskReadImgX(section, i, path, pathsize) <= 0 || path[0] == '\0')
                 continue;
             FsFile f = SD.open(path, O_RDONLY);
             bool isDir = f.isOpen() && f.isDir();
@@ -574,8 +594,8 @@ static void onSetImage(int target)
             return;
     }
 
-    static char path[MAX_FILE_PATH * 2 + 2];
-    if (!toolboxImagePath(target, scsiDev.cdb[3], path, sizeof(path)))
+    char *path = TOOLBOX_SCRATCH(3);
+    if (!toolboxImagePath(target, scsiDev.cdb[3], path, MAX_FILE_PATH * 2 + 2))
     {
         toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
         return;
@@ -630,7 +650,8 @@ static bool toolboxReadBootEntry(int target, char *buf, size_t buflen)
 // Replaces (or with an empty path removes) the entry for target.
 static bool toolboxWriteBootEntry(int target, const char *path)
 {
-    static char entries[S2S_MAX_TARGETS][MAX_FILE_PATH + 1];
+    typedef char BootEntry[MAX_FILE_PATH + 1];
+    BootEntry *entries = (BootEntry*)&scsiDev.data[TOOLBOX_BOOT_ENTRIES];
     bool any = false;
     for (int i = 0; i < S2S_MAX_TARGETS; i++)
     {
@@ -714,10 +735,10 @@ static void onSetBootImage()
     if (target < 0)
         return;
 
-    static char path[MAX_FILE_PATH * 2 + 2];
+    char *path = TOOLBOX_SCRATCH(3);
     if (scsiDev.cdb[3] & 0x01)
     {
-        if (!toolboxImagePath(target, scsiDev.cdb[4], path, sizeof(path)))
+        if (!toolboxImagePath(target, scsiDev.cdb[4], path, MAX_FILE_PATH * 2 + 2))
         {
             toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
             return;
@@ -762,8 +783,8 @@ static void onGetBootImage()
     int target = toolboxAnyTargetFromCdb();
     if (target < 0)
         return;
-    char path[MAX_FILE_PATH + 1];
-    toolboxReadBootEntry(target, path, sizeof(path));
+    char *path = TOOLBOX_SCRATCH(3);
+    toolboxReadBootEntry(target, path, MAX_FILE_PATH + 1);
     toolboxReturnString(path, scsiDev.cdb[8]);
 }
 
@@ -777,7 +798,7 @@ static bool toolboxPlainName(const char *name)
 
 static void toolboxPathInWorkingDir(const char *name, char *path, size_t pathlen)
 {
-    char dir[MAX_FILE_PATH + 1];
+    char dir[MAX_FILE_PATH + 1];   // short-lived, no nested buffers
     getToolBoxSharedDir(dir);
     size_t dirlen = strlen(dir);
     bool slash = dirlen > 0 && dir[dirlen - 1] == '/';
@@ -787,9 +808,9 @@ static void toolboxPathInWorkingDir(const char *name, char *path, size_t pathlen
 // METADATA 0x16: DATA OUT = file name, CDB[8] = its length
 static void onDeleteFile()
 {
-    char name[MAX_FILE_PATH + 1];
-    static char path[MAX_FILE_PATH * 2 + 2];
-    if (!toolboxReadParam(name, sizeof(name), scsiDev.cdb[8]))
+    char *name = TOOLBOX_SCRATCH(5);
+    char *path = TOOLBOX_SCRATCH(3);
+    if (!toolboxReadParam(name, MAX_FILE_PATH + 1, scsiDev.cdb[8]))
         return;
     if (!toolboxPlainName(name))
     {
@@ -799,7 +820,7 @@ static void onDeleteFile()
     if (toolboxWriteBlocked(name))
         return;
 
-    toolboxPathInWorkingDir(name, path, sizeof(path));
+    toolboxPathInWorkingDir(name, path, MAX_FILE_PATH * 2 + 2);
     FsFile f = SD.open(path, O_RDONLY);
     bool isFile = f.isOpen() && !f.isDir();
     f.close();
@@ -815,11 +836,11 @@ static void onDeleteFile()
 // METADATA 0x17: DATA OUT = "old\0new\0", CDB[8] = total length
 static void onRenameFile()
 {
-    char names[MAX_FILE_PATH * 2 + 2];
-    static char oldpath[MAX_FILE_PATH * 2 + 2];
-    static char newpath[MAX_FILE_PATH * 2 + 2];
+    char *names = TOOLBOX_SCRATCH(5);
+    char *oldpath = TOOLBOX_SCRATCH(3);
+    char *newpath = TOOLBOX_SCRATCH(4);
     uint8_t len = scsiDev.cdb[8];
-    if (!toolboxReadParam(names, sizeof(names), len))
+    if (!toolboxReadParam(names, MAX_FILE_PATH * 2 + 2, len))
         return;
 
     const char *oldname = names;
@@ -833,8 +854,8 @@ static void onRenameFile()
     if (toolboxWriteBlocked(oldname) || toolboxWriteBlocked(newname))
         return;
 
-    toolboxPathInWorkingDir(oldname, oldpath, sizeof(oldpath));
-    toolboxPathInWorkingDir(newname, newpath, sizeof(newpath));
+    toolboxPathInWorkingDir(oldname, oldpath, MAX_FILE_PATH * 2 + 2);
+    toolboxPathInWorkingDir(newname, newpath, MAX_FILE_PATH * 2 + 2);
     if (!SD.exists(oldpath) || SD.exists(newpath) || !SD.rename(oldpath, newpath))
     {
         logmsg("Toolbox: could not rename ", oldpath, " to ", newpath);
