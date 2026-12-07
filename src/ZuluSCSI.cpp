@@ -2450,6 +2450,16 @@ static void spin_for_reboot(bool rebooting)
 {
   if (rebooting)
   {
+    // A reboot asked for by a SCSI command (Toolbox REBOOT) is flagged while
+    // that command is still on the bus: finish its status and message
+    // phases first, or the host sees the target vanish mid-command (Linux:
+    // host_status 0x4) and reports the reboot as failed.
+    uint32_t bus_wait_start = millis();
+    while (scsiDev.phase != BUS_FREE && (uint32_t)(millis() - bus_wait_start) < 1000)
+    {
+      scsiPoll();
+      platform_reset_watchdog();
+    }
     while (!scsiIsWriteFinished(NULL) || !scsiIsReadFinished(NULL))
     {
       platform_reset_watchdog();

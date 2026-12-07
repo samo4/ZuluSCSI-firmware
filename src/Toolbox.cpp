@@ -1092,7 +1092,16 @@ static void onSendFilePrep(char * dir_name)
     {
         return;
     }
-    SD.chdir(dir_name);
+    // The folder may not exist yet (ToolBoxSharedDir is created on first
+    // listing). If chdir() failed and was ignored, the file was created in
+    // whatever folder was current, usually the card root.
+    if (!SD.chdir(dir_name) && !(SD.mkdir(dir_name) && SD.chdir(dir_name)))
+    {
+        logmsg("Toolbox: cannot open or create folder ", dir_name, " for ", file_name);
+        SD.chdir("/");
+        toolboxCheckCondition(ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+        return;
+    }
     gFile.open(file_name, O_WRONLY | O_CREAT | O_TRUNC);
     SD.chdir("/");
     if(gFile.isOpen() && gFile.isWritable())
