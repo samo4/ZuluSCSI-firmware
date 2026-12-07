@@ -138,6 +138,25 @@ give it:
 It should fail without the fix and pass with it. A FAT32 variant (FAT cache)
 would show that the problem is not limited to exFAT.
 
+## 2026-12-07: it happened again, after a failed write
+
+With `a67e1e5` (and the cache fix) on the card, the first sector of the
+root directory was overwritten again: entries for `zululog.txt` and
+`zululog_prev.txt`, then log text ending `SDIO card reports unknown write
+status 0x03F` (no CRC status token from the card), then the old
+directory bytes shifted by 444. So a write of image data failed, and the
+log save that followed wrote into the root directory. Whether the cache
+was involved again or another path did it is not known; `a67e1e5` could
+not help, because it only reacts to a failed *log* write.
+
+`ebdd9f9` stops all log writes after any SD read/write error: the
+RP2MCU SDIO driver counts failed commands and transfers once the card is
+up (`g_sd_io_error_count`), and `save_logfile()` stops when the count
+has changed since the log was opened. Applied from the host with
+zulutoolbox `update` (no card removal) and running on the ZuluSCSI Pico.
+The card itself (SanDisk-OID "SD", name SR64G, 11/2024) keeps reporting
+write errors and should be replaced.
+
 ## Recovering a damaged card
 
 - Do not put the card back in the ZuluSCSI: every boot rotates and writes the
