@@ -87,6 +87,9 @@ bool g_romdrive_active;
 bool g_sdcard_present;
 bool g_rebooting = false;
 bool g_log_to_sd = true;
+volatile uint32_t g_sd_io_error_count = 0;
+// g_sd_io_error_count when the log file was opened
+static uint32_t g_sd_io_errors_at_log_open = 0;
 #ifndef SD_SPEED_CLASS_WARN_BELOW
 #define SD_SPEED_CLASS_WARN_BELOW 10
 #endif
@@ -107,7 +110,21 @@ void save_logfile(bool always = false)
 
   if (!g_log_to_sd || g_log_lock)
     return;
-  
+
+  if (g_sd_io_error_count != g_sd_io_errors_at_log_open)
+  {
+    // A read or write of the card failed (an image transfer, the log, or
+    // anything else) since the log was opened. Twice such a failure was
+    // followed by log text written over the start of the exFAT root
+    // directory, which hides every image on the card. Write nothing more
+    // to the card's file system; the log stays in RAM and on the console.
+    // Reinserting the card, or a restart, resumes logging.
+    g_log_to_sd = false;
+    logmsg("WARNING: SD card read/write error, no further log messages will be written to ",
+           LOGFILE, " (protecting the card's file system). Check or replace the card.");
+    return;
+  }
+
   static uint32_t prev_log_pos = 0;
   static uint32_t prev_log_len = 0;
   static uint32_t prev_log_save = 0;
@@ -303,6 +320,8 @@ void init_logfile()
   // the SD card even with LogToSDCard=0, then stopped -- exactly this
   // one forced flush leaking through before the flag took effect.
   g_log_to_sd = temp_log_to_sd;
+  // Errors before this point (card probing, an earlier card) do not count.
+  g_sd_io_errors_at_log_open = g_sd_io_error_count;
 
   save_logfile(true);
 

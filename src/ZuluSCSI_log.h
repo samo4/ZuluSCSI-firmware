@@ -46,6 +46,12 @@ extern "C" bool g_log_debug;
 extern "C" bool g_log_ignore_busy_free;
 extern "C" uint32_t g_scsi_log_mask;
 extern "C" bool g_log_to_sd;
+// Number of SD card read/write errors since start, counted by the platform's
+// SD driver (0 on platforms that do not count). The firmware's own writes to
+// the card's file system (the log) stop when it changes: after a failed
+// transfer, the card and SdFat's caches are in an uncertain state, and a
+// directory update can then land on the wrong sector.
+extern "C" volatile uint32_t g_sd_io_error_count;
 
 // Firmware version string
 extern const char *g_log_firmwareversion;

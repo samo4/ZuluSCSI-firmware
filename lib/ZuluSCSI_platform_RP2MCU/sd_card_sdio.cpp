@@ -77,11 +77,18 @@ static uint32_t g_sdio_dma_buf[128];
 static uint32_t g_sdio_sector_count;
 static uint32_t g_sdio_crc_failure_count;
 static int g_sdio_clk_divider = 1;
+// Set once begin() has brought the card up: command failures before that are
+// card probing, not I/O errors.
+static bool g_sdio_card_ready = false;
 
 #define checkReturnOk(call) ((g_sdio_error = (call)) == SDIO_OK ? true : logSDError(__LINE__))
 static bool logSDError(int line)
 {
     g_sdio_error_line = line;
+    if (g_sdio_card_ready)
+    {
+        g_sd_io_error_count++;
+    }
     dbgmsg("SDIO SD card error on line ", line, ", error code ", (int)g_sdio_error);
     return false;
 }
@@ -126,6 +133,7 @@ bool SdioCard::begin(SdioConfig sdioConfig)
 {
     uint32_t reply;
     sdio_status_t status;
+    g_sdio_card_ready = false;
     
     // Initialize at 1 MHz clock speed
     rp2040_sdio_init(g_zuluscsi_timings->sdio.clk_div_1mhz);
@@ -234,11 +242,15 @@ bool SdioCard::begin(SdioConfig sdioConfig)
     // Increase clock rate to CPU clock / 5 / clkdiv
     rp2040_sdio_init(g_sdio_clk_divider);
 
+    g_sdio_card_ready = true;
     return true;
 }
 
 static void sdiocard_error_monitor(SdioCard *card, sdio_status_t error)
 {
+    // Every failed data transfer (read or write) comes through here.
+    g_sd_io_error_count++;
+
     if (error == SDIO_ERR_DATA_CRC || error == SDIO_ERR_WRITE_CRC || error == SDIO_ERR_RESPONSE_CRC)
     {
         g_sdio_crc_failure_count++;
