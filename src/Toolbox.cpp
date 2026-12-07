@@ -22,6 +22,9 @@
 #include "ZuluSCSI_disk.h"
 #include "ZuluSCSI_cdrom.h"
 #include "ZuluSCSI_log.h"
+#include "ZuluSCSI_config.h"
+#include "ZuluSCSI_platform.h"
+#include <stdio.h>
 #include <minIni.h>
 #include <SdFat.h>
 extern "C" {
@@ -334,7 +337,8 @@ static void onGetCapabilities()
 {
     memset(scsiDev.data, 0, 8);
     scsiDev.data[0] = TOOLBOX_API_VERSION;
-    scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND | TOOLBOX_CAP_IMAGES;
+    scsiDev.data[1] = TOOLBOX_CAP_LARGE_TRANSFERS | TOOLBOX_CAP_LARGE_SEND | TOOLBOX_CAP_IMAGES
+                    | TOOLBOX_CAP_FIRMWARE_INFO;
     if (toolboxOption("EnableToolboxWorkingDir"))
         scsiDev.data[1] |= TOOLBOX_CAP_SET_WORKING_DIR;
     if (toolboxOption("EnableToolboxReboot"))
@@ -879,6 +883,38 @@ static void onReboot()
     g_rebooting = true;
 }
 
+// METADATA 0x18: what this firmware is, as "key=value" lines, NUL-terminated
+// and truncated to the allocation length in CDB[7-8]:
+//   version=2026.12.03-devel
+//   built=2026-12-07T12:00:00
+//   commit=<40 hex digits>[-dirty]
+//   ref=<branch or tag>
+//   board=<the board name firmware .bin files must start with>
+//   platform=<PLATFORM_NAME>
+static void onGetFirmwareInfo()
+{
+    uint32_t alloc_len = ((uint32_t)scsiDev.cdb[7] << 8) | scsiDev.cdb[8];
+    char *text = (char*)scsiDev.data;
+    int len = snprintf(text, 512,
+        "version=%s\nbuilt=%s\ncommit=%s\nref=%s\nboard=%s\nplatform=%s\n",
+        g_log_short_firmwareversion, g_log_build_timestamp, g_log_firmware_commit,
+        g_log_firmware_ref, FIRMWARE_NAME_PREFIX, g_platform_name);
+    if (len < 0)
+        len = 0;
+    if (len > 511)
+        len = 511;
+    uint32_t total = (uint32_t)len + 1;
+    if (alloc_len < total)
+        total = alloc_len;
+    if (total == 0)
+    {
+        scsiDev.phase = STATUS;
+        return;
+    }
+    scsiDev.dataLen = total;
+    scsiDev.phase = DATA_IN;
+}
+
 // Handle 0xD9 metadata command with subcommands
 // CDB[1] = subcommand
 // CDB[8] = allocation or parameter list length, meaning depends on subcommand
@@ -930,6 +966,11 @@ static void onMetadataCommand()
                 onSetWorkingDir();
             else
                 onGetWorkingDir();
+            break;
+
+        case TOOLBOX_SUBCMD_GET_FIRMWARE_INFO:
+            dbgmsg("TOOLBOX_METADATA: GET_FIRMWARE_INFO");
+            onGetFirmwareInfo();
             break;
 
         case TOOLBOX_SUBCMD_REBOOT:

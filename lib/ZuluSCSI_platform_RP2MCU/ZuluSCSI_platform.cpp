@@ -584,6 +584,7 @@ void platform_init()
 
     logmsg("Platform: ", g_platform_name);
     logmsg("FW Version: ", g_log_firmwareversion);
+    logmsg("FW Commit: ", g_log_firmware_commit, " (", g_log_firmware_ref, ")");
 
 #ifdef HAS_DIP_SWITCHES
     if (working_dip)

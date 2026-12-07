@@ -44,6 +44,7 @@ than the existing `SET_NEXT_CD`.
 | `0x10` | BOOT_IMAGE | `EnableToolboxBootImage = 1` |
 | `0x20` | IMAGES | always |
 | `0x40` | FILE_OPS | `EnableToolboxFileOps = 1` |
+| `0x80` | FIRMWARE_INFO | always |
 
 A disabled or unknown subcommand returns CHECK CONDITION, ILLEGAL REQUEST,
 INVALID FIELD IN CDB.
@@ -65,6 +66,7 @@ INVALID FIELD IN CDB.
 | `0x15` | SET_IMAGE | `[2]` target; `[3]` = index | none |
 | `0x16` | DELETE_FILE | `[8]` = length | OUT: file name in the working directory |
 | `0x17` | RENAME_FILE | `[8]` = total length | OUT: `old\0new\0` in the working directory |
+| `0x18` | GET_FIRMWARE_INFO | `[7-8]` = allocation length | IN: `key=value` lines, NUL-terminated |
 
 ### Working directory (0x02 / 0x03)
 
@@ -107,6 +109,26 @@ fixed disks, use SET_BOOT_IMAGE.
 Only plain file names in the working directory: no `/`, no hidden files, no
 folders.
 
+### Firmware info (0x18)
+
+Says exactly which build is running, so a host can check that a firmware
+update took effect:
+
+```
+version=2026.12.03-devel
+built=2026-12-07T12:00:00
+commit=<full 40-digit git commit>[-dirty]
+ref=feature/toolbox-extensions
+board=ZuluSCSI_Pico
+platform=ZuluSCSI Pico
+```
+
+`commit` is `git rev-parse HEAD` at build time (`src/inject_build_info.py`),
+`-dirty` if the tree had uncommitted changes; `ref` is the branch or tag
+(`GITHUB_REF_NAME` in CI). `board` is the prefix a firmware `.bin` on the
+card must have to be flashed. The log also gets a `FW Commit:` line at start.
+Lines may be added later: clients should look keys up, not count lines.
+
 ## Write safety (all file-changing commands)
 
 SEND_FILE_PREP, DELETE_FILE, RENAME_FILE and SET_BOOT_IMAGE are refused with
@@ -146,7 +168,7 @@ zulutoolbox /dev/sg3 update ZuluSCSI-FW_2026-12-05_389f37b.zip  # firmware updat
 
 ## Open points before proposing upstream
 
-- Agree subcommand and capability numbers `0x10`-`0x17` / `0x08`-`0x40` with
+- Agree subcommand and capability numbers `0x10`-`0x18` / `0x08`-`0x80` with
   BlueSCSI, so clients work with both.
 - The hardware (RP2040, RP2350) has not been tested yet. CI only checks that it
   builds.

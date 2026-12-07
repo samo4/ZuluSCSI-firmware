@@ -60,6 +60,7 @@
 #define TOOLBOX_SUBCMD_DELETE_FILE      0x16  // in the working dir; needs EnableToolboxFileOps
 #define TOOLBOX_SUBCMD_RENAME_FILE      0x17  // in the working dir; needs EnableToolboxFileOps
 #define TOOLBOX_SUBCMD_SET_IMAGE        0x15  // CDB[2] = ID, CDB[3] = index; removable media only
+#define TOOLBOX_SUBCMD_GET_FIRMWARE_INFO 0x18 // CDB[7-8] = allocation length; always available
 
 // Capability flags for TOOLBOX_SUBCMD_GET_CAPABILITIES
 #define TOOLBOX_CAP_LARGE_TRANSFERS     0x01  // Supports transfers larger than 512 bytes
@@ -69,6 +70,7 @@
 #define TOOLBOX_CAP_BOOT_IMAGE          0x10  // METADATA 0x11 / 0x12
 #define TOOLBOX_CAP_IMAGES              0x20  // METADATA 0x13 - 0x15
 #define TOOLBOX_CAP_FILE_OPS            0x40  // METADATA 0x16 / 0x17
+#define TOOLBOX_CAP_FIRMWARE_INFO       0x80  // METADATA 0x18
 
 // File holding the boot image chosen per SCSI ID with SET_BOOT_IMAGE
 #define TOOLBOX_BOOT_FILE "zuluboot.txt"

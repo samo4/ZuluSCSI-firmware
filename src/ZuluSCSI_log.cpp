@@ -53,6 +53,15 @@
 #endif
 const char *g_log_firmwareversion = ZULU_FW_VERSION " " ZULU_BUILD_TIMESTAMP " git:" ZULU_BUILD_GIT_REV;
 const char *g_log_short_firmwareversion = ZULU_FW_VERSION;
+#ifndef ZULU_BUILD_GIT_COMMIT
+#define ZULU_BUILD_GIT_COMMIT "unknown"
+#endif
+#ifndef ZULU_BUILD_GIT_REF
+#define ZULU_BUILD_GIT_REF "unknown"
+#endif
+const char *g_log_build_timestamp = ZULU_BUILD_TIMESTAMP;
+const char *g_log_firmware_commit = ZULU_BUILD_GIT_COMMIT;
+const char *g_log_firmware_ref = ZULU_BUILD_GIT_REF;
 
 bool g_log_debug = false;
 bool g_log_ignore_busy_free = false;

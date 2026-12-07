@@ -56,6 +56,11 @@ extern "C" volatile uint32_t g_sd_io_error_count;
 // Firmware version string
 extern const char *g_log_firmwareversion;
 extern const char *g_log_short_firmwareversion;
+// Build time, the full git commit (40 hex digits, "-dirty" if the tree had
+// changes) and the branch or tag the firmware was built from
+extern const char *g_log_build_timestamp;
+extern const char *g_log_firmware_commit;
+extern const char *g_log_firmware_ref;
 
 // Log string
 void log_raw(const char *str);
