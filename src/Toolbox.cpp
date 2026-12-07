@@ -1161,8 +1161,17 @@ static void onSendFilePrep(char * dir_name)
 
 static void onSendFileEnd(void)
 {
-    gFile.sync();
+    // The last data and the directory entry reach the card here: a failure
+    // means the file is incomplete or missing, so the host must not go on
+    // (e.g. restart to install a firmware file that is not there).
+    bool ok = gFile.isOpen() && gFile.sync() && !gFile.getWriteError();
     gFile.close();
+    if (!ok)
+    {
+        logmsg("Toolbox: finishing the uploaded file failed, sdErrorCode: ", (int)SD.sdErrorCode());
+        toolboxCheckCondition(MEDIUM_ERROR, WRITE_ERROR_AUTO_REALLOCATION_FAILED);
+        return;
+    }
     scsiDev.phase = STATUS;
 }
 
